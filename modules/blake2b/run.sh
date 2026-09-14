@@ -137,6 +137,169 @@ echo "=== post-loader state ==="
 cat ~/loadbit_log.txt 2>/dev/null | tail -40
 dmesg 2>/dev/null | tail -20
 
+# --- BEGIN vccint persistence -------------------------------------------------
+# VCCINT does not survive a power cycle. The board comes up at ~645 mV and
+# NOTHING in this repo or the vendor deploy path sets it -- a case-insensitive
+# search for vccint|voltage|setvoltage across every file, the four ARM binaries
+# included, returns zero hits. Nominal for this -2E part is 850 mV. So after any
+# power cycle blake2b.service auto-starts and the FPGA is clocked below the
+# voltage its timing closed at, computing WRONG HASHES SILENTLY, with no human
+# anywhere in that loop. This script runs on every start before the miner, so
+# this is where the setpoint gets restored.
+#
+# This is NOT an overclock. 850 mV is nominal and is what the board has been
+# running at continuously; this makes the live operating point survive a reboot.
+#
+# --clk is NOT the knob. run.sh parses it and echoes it and nothing ever reads
+# it; the mining clock is an RTL constant baked into the bitstream.
+#
+# Placed AFTER the captured loader (no rail ramp concurrent with a JTAG
+# configuration sequence) and BEFORE the selftests (a loopback PASS taken at
+# 645 mV is meaningless, and a FAIL there sends someone chasing an RTL bug that
+# does not exist).
+#
+# The only mechanism reachable without SSH is the vendor CGI on localhost. That
+# CGI binds POST parameters POSITIONALLY -- right names in the wrong order once
+# shifted every value one slot and cost a physical power cycle. The field order
+# below is verbatim from set_voltage() in /var/www/html/N203dashboard.html and
+# must not be reordered, trimmed or extended.
+#
+# FAILS OPEN. Nothing here can stop the miner starting: no exit, no set -e,
+# every step time-bounded, and the outcome is PUBLISHED to voltage.json rather
+# than acted on. A bad verdict is the operator's abort signal, not this
+# script's -- it cannot reboot, and refusing to mine would be a self-inflicted
+# outage.
+VCCINT_TARGET_MV=850
+VCCINT_TOL_MV=15
+VOLT_JSON=$WEB/voltage.json
+VOLT_STAMP=/run/blake2b_voltage.stamp
+CGI_PATH=/cgi-bin/qcmap_web_cgi.cgi
+
+# Tracing off for this whole block: getDracaenaBoxInfo is harmless, but xtrace
+# prints expanded values and everything traced here lands in boot.log, which is
+# served over unauthenticated HTTP with directory listing enabled.
+set +x
+
+cgi_post() {
+    # $1 = urlencoded body. curl and python are NOT assumed to exist on this
+    # Ubuntu 16.04 image; wget is (the loader shells it out). bash /dev/tcp is
+    # the floor, and this script is already bash.
+    local body=$1 resp= line= n=0
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -O - -T 8 -t 1 --post-data="$body" "http://127.0.0.1$CGI_PATH" 2>/dev/null
+        return 0
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl -s -m 8 --data "$body" "http://127.0.0.1$CGI_PATH" 2>/dev/null
+        return 0
+    fi
+    exec 9<>/dev/tcp/127.0.0.1/80 2>/dev/null || return 1
+    printf 'POST %s HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
+           "$CGI_PATH" "${#body}" "$body" >&9 2>/dev/null
+    # Bounded twice -- per-read timeout AND a line cap -- so a half-open socket
+    # or a slow drip cannot hold the miner off the wire.
+    while IFS= read -r -t 8 line <&9; do
+        resp="$resp$line"
+        n=$((n+1)); [ "$n" -ge 300 ] && break
+    done
+    exec 9<&- 2>/dev/null; exec 9>&- 2>/dev/null
+    printf '%s' "$resp"
+}
+
+volt_field() {
+    # $1 = text, $2 = key. First numeric value, bounded so the pattern cannot
+    # run past its own field into the next one.
+    printf '%s' "$1" | grep -oE "\"$2\"[^0-9-]{0,8}-?[0-9]+" | head -1 | grep -oE '\-?[0-9]+$'
+}
+
+volt_report() {
+    # $1 result, $2 before, $3 after. Voltages and a verdict -- no credential
+    # is in scope here and none must ever be added.
+    printf '{"ts":"%s","target_mv":%d,"tol_mv":%d,"before_mv":%s,"after_mv":%s,"board_id":%s,"vcchbm_mv":%s,"src":"%s","result":"%s"}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$VCCINT_TARGET_MV" "$VCCINT_TOL_MV" \
+        "${2:-null}" "${3:-null}" "${VOLT_BOARD:-null}" "${VOLT_HBM:-null}" \
+        "${VOLT_SRC:-none}" "$1" > "$VOLT_JSON" 2>/dev/null
+    chmod 666 "$VOLT_JSON" 2>/dev/null
+    echo "voltage: result=$1 before=${2:-?} after=${3:-?} target=$VCCINT_TARGET_MV board=${VOLT_BOARD:-?} hbm=${VOLT_HBM:-?}"
+}
+
+volt_fix() {
+    local info= rec= before= after= i=0 age=0
+
+    # blake2b.service is Restart=always, so a crashlooping miner re-enters this
+    # script every few seconds. Never drive the VRM more than once per 5 min.
+    # /run is tmpfs, so a power cycle clears the stamp and the first start after
+    # a power cycle -- the one that matters -- always runs.
+    if [ -f "$VOLT_STAMP" ]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$VOLT_STAMP" 2>/dev/null || echo 0) ))
+        [ "$age" -lt 300 ] && { volt_report RATE_LIMITED; return 0; }
+    fi
+
+    # apache2 is ordered before this unit, but webserver.service (which backs
+    # the CGI) is not, so retry rather than judging on one cold miss.
+    while [ "$i" -lt 3 ]; do
+        info=$(cgi_post 'Page=getDracaenaBoxInfo')
+        [ -n "$info" ] && break
+        i=$((i+1)); sleep 5
+    done
+
+    # Pick the FPGA record that is actually on, rather than assuming index 0.
+    rec=$(printf '%s' "$info" | sed 's/},[[:space:]]*{/}\n{/g' \
+            | grep -E '"status"[^0-9]{0,4}1' | head -1)
+    if [ -n "$rec" ]; then VOLT_SRC=record; else VOLT_SRC=first; rec=$info; fi
+
+    before=$(volt_field "$rec" voltage_vccint)
+    VOLT_HBM=$(volt_field "$rec" voltage_hbm)
+    VOLT_BOARD=$(volt_field "$rec" boardId)
+    [ -n "$VOLT_BOARD" ] || VOLT_BOARD=0
+
+    # Cannot read => cannot build a SAFE write. setDracaenaSetvoltage needs
+    # voltage_hbm in the same POST, and the dashboard turns an empty field into
+    # 0 -- 0 mV on HBM is not a recoverable mistake. Report loudly, guess never.
+    if [ -z "$before" ] || [ -z "$VOLT_HBM" ]; then
+        volt_report UNREADABLE "$before" ""; return 0
+    fi
+
+    # Already there: the common warm-restart case. No VRM churn, no 25s wait.
+    if [ "$before" -ge $((VCCINT_TARGET_MV - VCCINT_TOL_MV)) ] \
+    && [ "$before" -le $((VCCINT_TARGET_MV + VCCINT_TOL_MV)) ]; then
+        volt_report ALREADY_OK "$before" "$before"; return 0
+    fi
+
+    # Same limits set_voltage() enforces client-side. REFUSED, not clamped: a
+    # clamp quietly applies a voltage nobody asked for.
+    if [ "$VCCINT_TARGET_MV" -lt 600 ] || [ "$VCCINT_TARGET_MV" -gt 950 ] \
+    || [ "$VOLT_HBM" -lt 1000 ] || [ "$VOLT_HBM" -gt 1300 ]; then
+        volt_report OUT_OF_RANGE "$before" ""; return 0
+    fi
+
+    : > "$VOLT_STAMP" 2>/dev/null
+
+    # FIELD ORDER IS LOAD-BEARING. voltage_hbm is echoed back at its CURRENT
+    # value, never left empty.
+    cgi_post "Page=setDracaenaSetvoltage&voltage_vccint=$VCCINT_TARGET_MV&voltage_hbm=$VOLT_HBM&board_id=$VOLT_BOARD&ip_address=127.0.0.1" >/dev/null 2>&1
+
+    # The reply says SUCCESS for anything it managed to parse, so it proves
+    # nothing. The dashboard tells the user the FPGA syncs in about 20 seconds.
+    # Wait that out and re-read the only value that matters.
+    sleep 25
+    after=$(volt_field "$(cgi_post 'Page=getDracaenaBoxInfo')" voltage_vccint)
+    if [ -z "$after" ]; then
+        volt_report VERIFY_UNREADABLE "$before" ""
+    elif [ "$after" -ge $((VCCINT_TARGET_MV - VCCINT_TOL_MV)) ] \
+      && [ "$after" -le $((VCCINT_TARGET_MV + VCCINT_TOL_MV)) ]; then
+        volt_report OK "$before" "$after"
+    else
+        volt_report MISMATCH "$before" "$after"
+    fi
+    return 0
+}
+
+echo "=== vccint persistence ==="
+volt_fix
+set -x
+# --- END vccint persistence ---------------------------------------------------
+
 # --- prove the binary runs at all before trusting the mining loop ---
 echo "=== selftest vectors ==="
 /opt/blake2b/blake2b --selftest vectors --status "$WEB/status.json" --log "$WEB/miner.log"
