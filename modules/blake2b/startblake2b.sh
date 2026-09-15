@@ -26,4 +26,4 @@ chmod +x /opt/blake2b/loadallblake2b /opt/blake2b/run.sh /opt/blake2b/blake2b 2>
 /opt/blake2b/loadallblake2b
 
 # No pool -> synthetic bring-up mode. See run.sh for why that is the Phase E default.
-exec /opt/blake2b/run.sh --pool= --wallet= --worker=bringup --clk=800
+exec /opt/blake2b/run.sh --pool= --wallet= --worker=bringup

@@ -46,8 +46,12 @@ exec >"$LOG" 2>&1
 # again before anything touches it.
 POOL=
 WALLET=
+# The vendor CGI's `info_miner` field arrives here via --worker=, set by
+# whatever the operator typed into the dashboard's miner-name box. Only the GBT
+# `shift<N>` path (below) reads it, to inflate the bring-up target -- it is
+# dead on the stratum path, which derives the pool worker name from $WALLET's
+# own POOL_WORKER instead. Still echoed to boot.log either way for diagnostics.
 WORKER=
-CLK=
 # Block rewards land here. The vendor UI has no field for a payout address, so
 # it is a constant rather than an argument; the miner validates the bech32
 # checksum before it will build a coinbase, because a typo here burns the
@@ -58,7 +62,6 @@ for a in "$@"; do
         --pool=*)   POOL=${a#--pool=}   ;;
         --wallet=*) WALLET=${a#--wallet=} ;;
         --worker=*) WORKER=${a#--worker=} ;;
-        --clk=*)    CLK=${a#--clk=}     ;;
         --payout=*) PAYOUT_ADDRESS=${a#--payout=} ;;
     esac
 done
@@ -66,7 +69,7 @@ done
 set -x
 
 echo "=== blake2b run $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-echo "pool=[$POOL] worker=[$WORKER] clk=[$CLK]"   # wallet deliberately not echoed
+echo "pool=[$POOL] worker=[$WORKER]"   # wallet deliberately not echoed
 uname -a
 cat /proc/device-tree/model 2>/dev/null; echo
 
@@ -104,14 +107,20 @@ chmod +x /opt/blake2b/blake2b 2>/dev/null
 # --- what the vendor actually generated ---
 # setDracaenaMiner rewrites startblake2b.sh from its template every START, so
 # the only way to know what really ran is to publish the generated copy.
-# REDACTED copy. The generated script carries the credential TWICE and in two
-# different shapes, which is why the first attempt at this still leaked:
-#   1. the run_command line, as --wallet=<user>:<password>
-#   2. the trailing #{...} config comment, as "u":"<user>:<password>"
-# Only the first was redacted initially. Both are handled here. Note "u1" must
-# not be caught by the second pattern, hence the exact "u": prefix.
+# REDACTED copy. Value-keyed, not shape-keyed: the generated script carries
+# the credential in more than one shape (--wallet=<user>:<password>, and the
+# trailing #{...} config comment's "u":"<user>:<password>"), and matching by
+# field name/shape is exactly how the first attempt at this still leaked --
+# any slot the value lands in that this file's author did not anticipate
+# passes through unredacted. Matching on the literal value of $WALLET instead
+# catches it wherever it appears, in any field, any shape, any number of times
+# per line. awk's index() does a plain substring search, so a value containing
+# regex metacharacters (/, &, .) is not a hazard the way it would be for sed.
 # This destination is served over HTTP with no authentication.
-redact() { sed -E -e 's/--wallet=[^ ]*/--wallet=<REDACTED>/g' -e 's/"u":"[^"]*"/"u":"<REDACTED>"/g'; }
+redact() { awk -v s="$WALLET" '{ line=$0; out="";
+    if (length(s)>0) { while ((p=index(line,s))>0) {
+        out = out substr(line,1,p-1) "<REDACTED>"; line = substr(line,p+length(s)) } }
+    print out line }'; }
 
 redact < /opt/blake2b/startblake2b.sh > "$WEB/generated-start.sh" 2>/dev/null
 chmod 666 "$WEB/generated-start.sh" 2>/dev/null
@@ -150,8 +159,8 @@ dmesg 2>/dev/null | tail -20
 # This is NOT an overclock. 850 mV is nominal and is what the board has been
 # running at continuously; this makes the live operating point survive a reboot.
 #
-# --clk is NOT the knob. run.sh parses it and echoes it and nothing ever reads
-# it; the mining clock is an RTL constant baked into the bitstream.
+# --clk was never the knob (run.sh no longer even accepts it): the mining clock
+# is an RTL constant baked into the bitstream.
 #
 # Placed AFTER the captured loader (no rail ramp concurrent with a JTAG
 # configuration sequence) and BEFORE the selftests (a loopback PASS taken at
@@ -335,11 +344,15 @@ chmod 666 "$WEB"/* 2>/dev/null
 # software and must match. That proves loader + UIO UART + framing + BLAKE2b end
 # to end.
 #
-# It is NOT real mining: the deployed bitstream prefilters on digest word H[0]
-# while Bitcoin's target convention needs H[3], so its candidates are not real
-# solutions no matter where the work came from. Real getblocktemplate mining
-# turns on once the RTL prefilter is fixed and the part resynthesized, at which
-# point setting the pool field to host:port takes this branch instead.
+# It is NOT real mining: no pool is configured, so the work is SYNTHETIC and
+# the target is deliberately inflated (see "$WORKER" above) purely to make a
+# candidate frequent enough to grade in a bring-up run -- there is no real
+# chain job behind it, no matter how correct the on-chip compare is. (The
+# bitstream's own prefilter used to compare the wrong digest word, H[0]
+# instead of Bitcoin's H[3]; that RTL bug was fixed and does not bear on why
+# this mode's candidates are not real solutions.) Real getblocktemplate mining
+# turns on by setting the pool field to host:port, which takes the branch
+# below instead.
 echo "=== miner ==="
 # setDracaenaMiner silently rejects a START whose pool or wallet field is empty
 # -- it returns an empty body instead of {"result":"SUCCESS"} -- so "no pool" has

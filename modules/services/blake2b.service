@@ -11,9 +11,6 @@ ExecStart=/opt/blake2b/startblake2b.sh
 # reboot. Always-restart retries until the uptime gate opens.
 Restart=always
 RestartSec=15
-# Bring-up target inflation. The FPGA prefilter is a 64-bit compare; raising this
-# makes candidates frequent enough to measure a rate in minutes rather than never.
-Environment=BLAKE2B_TARGET_SHIFT=64
 
 [Install]
 WantedBy=multi-user.target
