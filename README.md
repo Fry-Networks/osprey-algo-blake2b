@@ -30,15 +30,22 @@ How the 10% fee operates:
   on a dedicated Stratum dev session. By default, the miner connects to the
   operator's configured pool `host:port` using Fry Networks' public payout
   address (`<address>.frydev`). If an account-based pool rejects wallet
-  authentication for the dev session, the epoch is recorded in
+  authentication for the dev session, the primary dev session enters a 300 s
+  cooldown (zero reconnect storm) and activates an optional fallback dev pool if
+  configured via `--devfee-fallback-pool` / `OSPREY_DEVFEE_FALLBACK_POOL`; when
+  no fallback is configured or reachable, the epoch is recorded in
   `devfee_pool_skipped` and mining immediately falls back to the operator's
   session with zero interruption.
+- **Time-Share Allocation vs On-Chain Payout Variance:** The 1-in-10 schedule
+  allocates 10% of work epochs (time-share). Realized on-chain pool payout share
+  will naturally fluctuate around 10% due to pool luck, vardiff, PPLNS/PPS
+  payout windows, and any `devfee_pool_skipped` epochs.
 - **Live Telemetry:** Every counter is exposed openly in
   `http://<device-ip>/blake2b/status.json` and
   `http://<device-ip>/siacoin/status.json` (`devfee_percent`, `devfee_active`,
   `devfee_templates_total`, `devfee_templates_dev`, `devfee_pool_jobs`,
-  `devfee_pool_dev_jobs`, `devfee_pool_skipped`, `devfee_pool_shares`), and
-  declared in `web/html/libraries.json` (`"fee": 10`).
+  `devfee_pool_dev_jobs`, `devfee_pool_fallback_jobs`, `devfee_pool_skipped`,
+  `devfee_pool_shares`), and declared in `web/html/libraries.json` (`"fee": 10`).
 
 ## Public Osprey E300 (N2.0.30) Install Instructions
 
