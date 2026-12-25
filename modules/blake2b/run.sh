@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Fry Networks
 # Osprey BLAKE2b miner entrypoint.
 #
 # WHY THIS FILE EXISTS SEPARATELY FROM startblake2b.sh

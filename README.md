@@ -118,5 +118,5 @@ Confirm:
 
 ## License
 
-**MIT + NO CLAUDE License** — `Copyright (c) 2026 Fry Networks`. See
+**MIT License** — Copyright (c) 2026 Fry Networks. See
 [LICENSE](LICENSE) for full terms.

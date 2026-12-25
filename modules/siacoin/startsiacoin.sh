@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Fry Networks
 # Fallback entrypoint for siacoin.service.
 #
 # THIS FILE IS EXPECTED TO BE OVERWRITTEN. Pressing "START" in the web UI

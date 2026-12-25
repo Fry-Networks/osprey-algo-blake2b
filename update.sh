@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Fry Networks
 # Deploy driver for the BLAKE2b algo module.
 #
 # /opt/algorithm/algorithm_update clones the repo named by the web UI's gitlink

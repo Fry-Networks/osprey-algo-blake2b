@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Fry Networks
 # Osprey Siacoin miner entrypoint.
 #
 # The sibling of modules/blake2b/run.sh, and it exists for the same reason: the
