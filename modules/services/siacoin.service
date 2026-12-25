@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Fry Networks
 [Unit]
 Description=Osprey Siacoin BLAKE2b Miner
 After=network-online.target apache2.service
