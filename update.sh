@@ -106,7 +106,87 @@ done
 # web/html/* lands on /var/www/html/. This is what puts the merged
 # libraries.json in place -- without it the UI rejects the algo outright with
 # "Error: Miner not found: blake2b".
-sudo cp -R "$1"/web/html/* /var/www/html/
+# --- web/html non-clobber install & libraries.json merge (Python 3.5.2-safe) ---
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+if [ -f /var/www/html/libraries.json ]; then
+    sudo cp -a /var/www/html/libraries.json "/var/www/html/libraries.json.bak.${TS}"
+    sudo chmod 600 "/var/www/html/libraries.json.bak.${TS}"
+fi
+for item in "$1"/web/html/*; do
+    base="$(basename "$item")"
+    if [ "$base" = "libraries.json" ] && [ -f /var/www/html/libraries.json ]; then
+        continue
+    fi
+    sudo cp -R "$item" /var/www/html/
+done
+if [ -f "$1"/web/html/libraries.json ]; then
+    sudo /usr/bin/python3 -B - "$1"/web/html/libraries.json /var/www/html/libraries.json <<'PYEOF'
+import json
+import os
+import sys
+
+src_path = sys.argv[1]
+dst_path = sys.argv[2]
+
+with open(src_path, "rb") as sf:
+    incoming = json.loads(sf.read().decode("utf-8"))
+
+if os.path.isfile(dst_path):
+    with open(dst_path, "rb") as df:
+        existing = json.loads(df.read().decode("utf-8"))
+else:
+    existing = {}
+
+if not isinstance(existing, dict):
+    existing = {}
+
+dev_fees = existing.get("dev_fees")
+if not isinstance(dev_fees, dict):
+    dev_fees = {}
+    existing["dev_fees"] = dev_fees
+
+fry_dst = dev_fees.get("frynetworks")
+if not isinstance(fry_dst, dict):
+    fry_dst = {}
+    dev_fees["frynetworks"] = fry_dst
+
+inc_dev_fees = incoming.get("dev_fees")
+inc_fry = inc_dev_fees.get("frynetworks") if isinstance(inc_dev_fees, dict) else {}
+if isinstance(inc_fry, dict):
+    for algo_name in ("blake2b", "siacoin"):
+        if algo_name in inc_fry:
+            fry_dst[algo_name] = inc_fry[algo_name]
+
+tmp_path = dst_path + ".tmp." + str(os.getpid())
+payload = (json.dumps(existing, indent=2, sort_keys=True) + "\n").encode("utf-8")
+with open(tmp_path, "wb") as tf:
+    tf.write(payload)
+    tf.flush()
+    os.fsync(tf.fileno())
+os.replace(tmp_path, dst_path)
+PYEOF
+fi
+# --- install official Let's Encrypt ISRG Root X1/X2 CAs if missing ---
+sudo mkdir -p /usr/local/share/ca-certificates
+CA_UPDATED=0
+for pair in "ISRG_Root_X1.pem:isrg-root-x1.crt" "ISRG_Root_X2.pem:isrg-root-x2.crt"; do
+    src_name="${pair%%:*}"
+    dst_name="${pair##*:}"
+    if [ -s "$1/certs/${src_name}" ] && [ ! -s "/usr/local/share/ca-certificates/${dst_name}" ]; then
+        sudo cp "$1/certs/${src_name}" "/usr/local/share/ca-certificates/${dst_name}"
+        sudo chmod 644 "/usr/local/share/ca-certificates/${dst_name}"
+        CA_UPDATED=1
+    fi
+    if [ -s "/usr/local/share/ca-certificates/${dst_name}" ] && [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+        cert_marker="$(grep -m 1 -v "^-----" "/usr/local/share/ca-certificates/${dst_name}")"
+        if [ -n "$cert_marker" ] && ! grep -Fq "$cert_marker" /etc/ssl/certs/ca-certificates.crt; then
+            cat "/usr/local/share/ca-certificates/${dst_name}" | sudo tee -a /etc/ssl/certs/ca-certificates.crt >/dev/null
+        fi
+    fi
+done
+if [ "$CA_UPDATED" = "1" ] && command -v update-ca-certificates >/dev/null 2>&1; then
+    sudo update-ca-certificates
+fi
 sudo chown -R www-data:www-data /var/www/html/
 sudo chmod 777 "$WEB"
 
